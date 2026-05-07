@@ -1,19 +1,23 @@
-"""Day 17 Lab -- Performance Tuning: Partitions, Caching, and Small Files.
+"""Spark SQL pipeline for the ShopFlow Day 17 lab.
 
-Two implementation tasks plus a written synthesis exercise (see README).
+Covers small-files diagnostics, OPTIMIZE compaction, and partition pruning
+reporting on Delta tables. Two tasks are implemented:
+
+  profile_table   -- Task 1: diagnostic profile of a Delta table
+  pruning_report  -- Task 2: partition pruning working and failing on the same table
 
 Provided helpers (do not modify):
-- _count_parquet_files
-- seed_small_files_table
-- seed_partitioned_table
-
-Stubs to implement:
-- profile_table          -- Task 1
-- pruning_report         -- Task 2
+  _count_parquet_files
+  _count_parquet_files_recursive
+  count_active_files
+  seed_small_files_table
+  seed_orders_table
+  seed_partitioned_table
 """
 
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -28,12 +32,16 @@ logger = logging.getLogger(__name__)
 DELTA_PATH = "/tmp/shopflow_perf/small_files_table"
 PARTITIONED_PATH = "/tmp/shopflow_perf/partitioned_table"
 
+# Matches a non-empty PartitionFilters clause in an executed query plan.
+# Used in pruning_report to detect whether partition pruning fired.
+_PARTITION_FILTERS_NONEMPTY = re.compile(r"PartitionFilters: \[[^\]]+\]")
+
 
 # ── Provided plumbing ─────────────────────────────────────────────────
 
 
 def _count_parquet_files(path: str) -> int:
-    """Count .parquet files at the top level of a Delta directory.
+    """Return the number of .parquet files at the top level of a Delta directory.
 
     Returns 0 if the path does not exist. For partitioned tables, walk
     subdirectories yourself in your task code.
@@ -44,12 +52,12 @@ def _count_parquet_files(path: str) -> int:
 
 
 def _count_parquet_files_recursive(path: str) -> int:
-    """Recursive on-disk parquet count -- includes soft-deleted files.
+    """Return the total on-disk parquet count, including soft-deleted files.
 
-    Useful for the synthesis task (comparing two fresh tables) but NOT the
-    right measure post-OPTIMIZE: OPTIMIZE rewrites data into new files but
-    leaves the old files on disk until ``VACUUM`` runs. For active-file
-    counting use :func:`count_active_files` instead.
+    Useful for comparing two fresh tables where no OPTIMIZE has run yet.
+    NOT the right measure post-OPTIMIZE: OPTIMIZE rewrites data into new
+    files but leaves the old files on disk until VACUUM runs. For
+    active-file counting use :func:`count_active_files` instead.
     """
     if not os.path.exists(path):
         return 0
@@ -60,12 +68,12 @@ def _count_parquet_files_recursive(path: str) -> int:
 
 
 def count_active_files(spark: SparkSession, path: str) -> int:
-    """Return the number of *currently active* parquet files in a Delta table.
+    """Return the number of currently active parquet files in a Delta table.
 
-    Reads from the Delta transaction log via ``DESCRIBE DETAIL`` rather than
-    listing the filesystem. This is the production-correct measure -- it
-    drops after OPTIMIZE because OPTIMIZE replaces the active file set even
-    though the old files remain on disk until ``VACUUM``.
+    Reads from the Delta transaction log via DESCRIBE DETAIL rather than
+    listing the filesystem. This is the production-correct measure: the
+    active file count drops after OPTIMIZE because OPTIMIZE replaces the
+    active file set, even though the old files remain on disk until VACUUM.
     """
     if not os.path.exists(path):
         return 0
@@ -83,14 +91,13 @@ def seed_small_files_table(
 
     Default: 100,000 rows distributed across 1,000 parquet files (~100 rows
     per file). That is the realistic production pathology -- the lecture's
-    per-event sensor write pattern produces *exactly* this shape over time,
-    just slower. Tests pass smaller ``n_rows`` to keep fixtures fast.
+    per-event sensor write pattern produces exactly this shape over time,
+    just slower. Tests pass smaller n_rows to keep fixtures fast.
 
-    Implementation note: uses ``repartitionByRange`` on ``order_id`` to
-    guarantee ``n_files`` non-empty parquet files. Plain ``repartition(N)``
-    uses hash partitioning, which collides on small inputs and produces
-    fewer partitions than requested -- range partitioning gives an even
-    split of the contiguous id range.
+    Uses repartitionByRange on order_id to guarantee n_files non-empty
+    parquet files. Plain repartition(N) uses hash partitioning, which
+    collides on small inputs and produces fewer partitions than requested;
+    range partitioning gives an even split of the contiguous id range.
     """
     if n_files is None:
         n_files = min(n_rows, 1_000) if n_rows > 0 else 1
@@ -124,16 +131,15 @@ def seed_orders_table(
 ) -> None:
     """Seed a realistic orders Delta table for the synthesis task.
 
-    Generates *n_rows* orders distributed across *n_customers* distinct
-    customer names and *n_categories* distinct product categories. Names
-    are produced by Faker on the driver (a one-time ~500-row lookup
-    table); the bulk of the row generation is distributed via
-    ``spark.range``. This stays fast at 100k+ rows while giving realistic-
-    looking strings when students inspect the table.
+    Generates n_rows orders distributed across n_customers distinct customer
+    names and n_categories distinct product categories. Names are produced by
+    Faker on the driver (a one-time ~500-row lookup table); bulk row generation
+    is distributed via spark.range. Stays fast at 100k+ rows while giving
+    realistic-looking strings on inspection.
 
-    Pass ``partition_by="customer_id"`` (high cardinality) or
-    ``partition_by="category"`` (low cardinality) to write a partitioned
-    layout. ``None`` writes an unpartitioned table.
+    Pass partition_by="customer_id" (high cardinality) or
+    partition_by="category" (low cardinality) to write a partitioned layout.
+    None writes an unpartitioned table.
 
     Schema: order_id, customer_id (string name), category (string),
     price (double), order_date (string).
@@ -147,7 +153,6 @@ def seed_orders_table(
     fake = Faker()
     Faker.seed(seed)
 
-    # Driver-side: build small lookup tables (one-time, <1s for 510 strings).
     customer_lookup = spark.createDataFrame(
         [(i, fake.unique.name()) for i in range(n_customers)],
         schema=["customer_idx", "customer_id"],
@@ -163,7 +168,6 @@ def seed_orders_table(
         schema=["category_idx", "category"],
     )
 
-    # Distributed: build the bulk via spark.range, then broadcast-join the lookups.
     orders = (
         spark.range(n_rows)
         .selectExpr(
@@ -189,12 +193,12 @@ def seed_orders_table(
 def seed_partitioned_table(
     spark: SparkSession, path: str, n_rows: int = 100_000
 ) -> None:
-    """Write a Delta table partitioned by ``order_date`` (5 distinct dates).
+    """Seed a Delta table partitioned by order_date (5 distinct dates).
 
-    Default 100,000 rows distributed across 5 ``order_date`` partitions
+    Default 100,000 rows distributed across 5 order_date partitions
     (~20,000 rows each) via a single bulk write. Fast to seed; gives the
     pruning experiments enough volume that read-time differences are
-    measurable. Tests pass smaller ``n_rows`` to keep fixtures fast.
+    measurable. Tests pass smaller n_rows to keep fixtures fast.
     """
     if os.path.exists(path):
         shutil.rmtree(path)
@@ -212,85 +216,113 @@ def seed_partitioned_table(
 
 
 def profile_table(spark: SparkSession, path: str) -> dict:
-    """Task 1 -- Build a diagnostic for a Delta table at *path*.
+    """Return a diagnostic profile of the Delta table at path.
 
-    Return a dict with **exactly** these keys:
+    Keys returned:
+      file_count         int   -- number of active parquet files (from Delta log)
+      row_count          int   -- total number of rows in the table
+      avg_rows_per_file  float -- row_count / file_count; 0.0 if file_count == 0
+      read_time_s        float -- wall-clock seconds to read and count the table
 
-      file_count         int   -- number of *active* parquet files (from the Delta log)
-      row_count          int   -- number of rows in the table
-      avg_rows_per_file  float -- row_count / file_count (0.0 if file_count == 0)
-      read_time_s        float -- wall-clock seconds to read+count the table
+    All four metrics together give the complete picture: file_count alone is
+    meaningless; avg_rows_per_file is the small-files signal; read_time_s
+    confirms the performance impact; row_count proves no data was lost when
+    comparing before and after OPTIMIZE.
 
-    Why all four together: in production you do not have one of these in
-    isolation. ``file_count`` alone tells you nothing; ``avg_rows_per_file``
-    is the actual small-files signal; ``read_time_s`` confirms the impact;
-    ``row_count`` proves you did not lose data when comparing before/after.
+    Uses count_active_files (reads the Delta transaction log) rather than
+    _count_parquet_files_recursive (walks the filesystem). The filesystem
+    count does not drop after OPTIMIZE because old files remain on disk
+    until VACUUM runs -- using it would hide a working compaction in
+    production monitoring.
 
-    Use ``count_active_files`` (provided), NOT ``_count_parquet_files_recursive``.
-    Active files come from the Delta log and drop after OPTIMIZE; on-disk count
-    does not drop until VACUUM runs. Reaching for the wrong helper is the kind
-    of mistake that hides a working OPTIMIZE in production monitoring.
+    NOTE: CACHE TABLE does NOT freeze a Delta snapshot. After caching a
+    Delta-backed view, a new commit to the Delta path invalidates the
+    cached plan via the transaction-log version tag. Any read after that
+    commit reflects the new row count, not the cached snapshot. To pin a
+    snapshot, use versionAsOf in your read options or collect the data to
+    Python before the commit.
     """
-    raise NotImplementedError("Task 1: implement profile_table")
+    file_count = count_active_files(spark, path)
+
+    start = time.time()
+    row_count = spark.read.format("delta").load(path).count()
+    read_time_s = time.time() - start
+
+    avg_rows_per_file = row_count / file_count if file_count > 0 else 0.0
+
+    return {
+        "file_count": file_count,
+        "row_count": row_count,
+        "avg_rows_per_file": float(avg_rows_per_file),
+        "read_time_s": read_time_s,
+    }
 
 
 # ── Task 2 ────────────────────────────────────────────────────────────
 
 
 def pruning_report(spark: SparkSession, path: str) -> dict:
-    """Task 2 -- Show pruning working *and* failing on the same table.
+    """Return a pruning comparison for the partitioned Delta table at path.
 
-    The lecture demonstrated only the success case. Here you must reproduce
-    the most common silent failure mode: filtering on a non-partition column.
+    Runs two filtered reads on the same table and captures the executed query
+    plan for each. The caller can use the returned plans to confirm when
+    partition pruning fires and when it silently does not.
 
-    The table at *path* is partitioned by ``order_date`` and contains a
-    ``customer_id`` column. Run two filters and capture each executed plan
-    via ``df._jdf.queryExecution().executedPlan().toString()``:
+    Keys returned:
+      partition_plan     str  -- executed plan for a filter on the partition column
+      partition_pruning  bool -- True if PartitionFilters is non-empty in that plan
+      other_plan         str  -- executed plan for a filter on a non-partition column
+      other_pruning      bool -- True if PartitionFilters is non-empty in that plan
 
-      1. Partition-column equality:     ``df.order_date == '2026-01-03'``
-      2. Non-partition-column equality: ``df.customer_id == 3``
-
-    Detection: the executed plan contains a ``PartitionFilters: [...]``
-    section. **Do not** check ``"PartitionFilters: [" in plan`` -- that
-    matches the empty case ``"PartitionFilters: []"`` because ``[`` is the
-    same character. Use a regex that requires non-empty bracket contents:
-
-        re.search(r"PartitionFilters: \\[[^\\]]+\\]", plan) is not None
-
-    Return a dict with **exactly** these keys:
-
-      partition_plan       str  -- executed plan for the partition-column filter
-      partition_pruning    bool -- True iff non-empty PartitionFilters in partition_plan
-      other_plan           str  -- executed plan for the customer_id filter
-      other_pruning        bool -- True iff non-empty PartitionFilters in other_plan
-
-    Expected outcome (asserted in tests): ``partition_pruning is True`` and
-    ``other_pruning is False`` -- pruning silently dies when the filter
-    column is not a partition column, even though the partition layout is
-    perfectly valid.
+    Expected behaviour: partition_pruning is True (Spark skips irrelevant
+    partitions); other_pruning is False (Spark reads all partitions silently,
+    no error or warning). The silent failure on non-partition columns is the
+    key lesson -- there is no exception, just a full scan.
     """
-    raise NotImplementedError("Task 2: implement pruning_report")
+    df = spark.read.format("delta").load(path)
+
+    # Filter on partition column -- pruning should fire
+    df_partition = df.filter(df.order_date == "2026-01-03")
+    df_partition.count()
+    partition_plan = df_partition._jdf.queryExecution().executedPlan().toString()
+    partition_pruning = _PARTITION_FILTERS_NONEMPTY.search(partition_plan) is not None
+
+    # Filter on non-partition column -- pruning silently does not fire
+    df_other = df.filter(df.customer_id == 3)
+    df_other.count()
+    other_plan = df_other._jdf.queryExecution().executedPlan().toString()
+    other_pruning = _PARTITION_FILTERS_NONEMPTY.search(other_plan) is not None
+
+    return {
+        "partition_plan": partition_plan,
+        "partition_pruning": partition_pruning,
+        "other_plan": other_plan,
+        "other_pruning": other_pruning,
+    }
 
 
 # ── Entry point ───────────────────────────────────────────────────────
 
 
 def _extract_partition_filters_line(plan: str) -> str:
-    """Return the first ``PartitionFilters: [...]`` line of *plan*, or a marker."""
+    """Return the first PartitionFilters: [...] line of plan.
+
+    Returns a placeholder string if no such line is present.
+    """
     for line in plan.splitlines():
         stripped = line.strip()
-        if stripped.startswith("PartitionFilters:"):
+        if "PartitionFilters" in stripped:
             return stripped
     return "PartitionFilters: <not present in plan>"
 
 
 def run_all() -> None:
-    """Run the two diagnostics end-to-end. Used by ``python -m standalone``.
+    """Run both diagnostics end-to-end. Used by python -m standalone.
 
-    Prints a side-by-side view of each problem so students can *see* the
-    pathology, not just read a boolean. Compare the file_count and read_time_s
-    rows before/after OPTIMIZE; compare the two PartitionFilters lines to see
-    pruning silently die.
+    Prints a side-by-side view of each problem so the pathology is visible
+    in output, not just as a boolean. Compare file_count and read_time_s
+    before and after OPTIMIZE; compare the two PartitionFilters lines to
+    see pruning silently fail on the non-partition column.
     """
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     spark = get_spark_session()
