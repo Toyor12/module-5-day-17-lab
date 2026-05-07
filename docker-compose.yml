@@ -22,7 +22,7 @@ services:
       dockerfile: Dockerfile.test
     working_dir: /app/shopflow
     volumes:
-      - ./shopflow:/app/shopflow
+      - ./standalone:/app/shopflow
     environment:
       POSTGRES_HOST: db
     depends_on:
