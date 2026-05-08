@@ -1,190 +1,180 @@
-# Day 17 Lab — Performance Tuning: Partitions, Caching, and Small Files
-
-> :de: [Deutsche Version](README_DE.md)
-
-**Time budget: 1 hour.** Two implementation tasks plus one written synthesis task.
+# Day 15 Lab — Spark SQL: Querying Large-Scale Data
 
 ## Objective
 
-Diagnose two of the three lakehouse performance pathologies you saw in lecture: the small-files problem and silently-broken partition pruning. The third (caching) is a pre-read, not a stub.
-
-You will not run a test suite to verify your work. You will **run the pipeline and read the output** — file counts dropping after `OPTIMIZE`, and an empty `PartitionFilters: []` line where a non-empty one belongs. The whole point of this lab is to see the pathology with your own eyes; a green checkmark is not a substitute.
+Query Delta tables using Spark SQL. You will register temp views, run GROUP BY and JOIN queries, capture EXPLAIN plans, optimize tables with OPTIMIZE and ZORDER BY, and probe the interaction between temp views, Delta appends, and `CACHE TABLE`.
 
 ## Learning Objectives
 
 By the end of this lab you will be able to (**Bloom's level: Apply -> Analyze**):
 
-1. **Build** a single diagnostic that combines file count, row count, and read time into a usable signal
-2. **Distinguish** working partition pruning from silently-broken pruning by reading the executed plan
-3. **Evaluate** a partition-column choice and explain why high cardinality multiplies the small-files problem
+1. **Register** a Delta table as a Spark SQL temporary view
+2. **Write** GROUP BY queries to compute per-category metrics
+3. **Join** a fact table with a dimension table using Spark SQL
+4. **Interpret** an EXPLAIN plan and identify scan, filter, and join nodes
+5. **Apply** OPTIMIZE and ZORDER BY and verify data is unchanged
+6. **Compare** the freshness behaviour of an uncached temp view, a `CACHE TABLE`-backed view, and a Delta append to explain whether a cached snapshot can be invalidated
+
+> No orchestrator variants for this lab. The only remaining orchestrator-backed day in this module is the Day 21 capstone.
 
 ## What is provided
 
-- `spark_config.py` — Delta-enabled SparkSession factory (complete, do not modify)
-- `pipeline.py` — `_count_parquet_files`, `_count_parquet_files_recursive`, `count_active_files`, `seed_small_files_table`, `seed_partitioned_table`, `seed_orders_table` are provided. Two functions are stubbed: `profile_table` and `pruning_report`.
-- `pipeline.py::run_all` — wires the two stubs into a single end-to-end run that prints a before/after view of each problem. This is the visualization you are working towards.
-
-> **Data volume.** The seed defaults match the realistic production pathology: `seed_small_files_table` produces **100,000 rows across 1,000 parquet files** (~100 rows per file); `seed_partitioned_table` produces **100,000 rows across 5 `order_date` partitions**. Both seed in seconds.
->
-> **Realistic data via Faker.** `seed_orders_table` (used by the synthesis task) produces 100,000 orders across 500 Faker-generated customer names and 10 product categories, using a small driver-side lookup broadcast-joined with `spark.range` so the bulk row generation stays distributed. Use it when you want realistic strings in `df.show()`; the other two seeds use synthetic ints/floats because Task 1 and Task 2 do not depend on data realism.
+- `standalone/src/standalone/pipeline.py` -- function stubs with TODOs (plus `create_orders_delta`, `create_categories_dimension`, and `append_extra_order` already implemented)
+- `standalone/src/standalone/spark_config.py` -- Delta-enabled SparkSession factory
+- `standalone/src/standalone/data/orders.csv` -- 20 sample orders
+- `standalone/src/standalone/data/categories.csv` -- 5-row category dimension
+- `standalone/tests/test_spark_sql.py` -- 14 TDD tests (13 task tests + 1 synthesis test)
 
 ## Setup
+
+Requires Java 17+. The lab is `standalone/` only; there is no orchestrator or Postgres.
 
 ```bash
 cd standalone
 uv sync --dev
-uv run python -m standalone   # crashes at NotImplementedError -- expected before you start
+uv run pytest tests/ -v
 ```
-
-Every time you finish a task, re-run `uv run python -m standalone` and read the output. That is the verification loop.
 
 ---
 
-## Task 1 — `profile_table` (~15 min)
+## Tasks
 
-Implement `profile_table(spark, path)` to return a single dict with **all four** of:
+### 🟢 Basic (~40 min)
 
-| key | type | meaning |
-|---|---|---|
-| `file_count` | int | *active* parquet files (from the Delta log) |
-| `row_count` | int | rows in the table |
-| `avg_rows_per_file` | float | `row_count / file_count`, or `0.0` if `file_count == 0` |
-| `read_time_s` | float | wall-clock seconds for a `read+count` |
+#### Task 0 — Conceptual Warm-Up (No Code)
 
-The lecture showed `count_parquet_files` and timing as separate concerns. In production you do not have either in isolation: `file_count` alone tells you nothing, `avg_rows_per_file` is the actual small-files signal, and `read_time_s` proves the impact. Your job is to combine them into one diagnostic you would actually run twice — once before, once after `OPTIMIZE`.
+1. What is the difference between a temporary view and a permanent table in Spark?
+2. When does Spark choose a broadcast join vs a shuffle join?
+3. What does OPTIMIZE do to a Delta table?
 
-> **Use `count_active_files`, NOT `_count_parquet_files_recursive`.** Active files come from the Delta log; the on-disk count does NOT drop after OPTIMIZE because the old files stay until VACUUM runs. Reaching for the wrong helper hides a working OPTIMIZE in production monitoring — and is the kind of mistake that makes someone re-run OPTIMIZE three times before realising it worked the first time.
+<details>
+<summary>Self-check (click after answering)</summary>
 
-### How to verify (run, do not test)
+1. A temporary view exists only for the SparkSession lifetime. A permanent table is stored in the catalog.
+2. Spark broadcasts the smaller table if it is below `spark.sql.autoBroadcastJoinThreshold` (default 10 MB).
+3. OPTIMIZE compacts many small files into fewer, larger files to improve read performance.
+
+</details>
+
+#### Task 1 — Register Temp View
+
+Implement `register_temp_view()` in `pipeline.py`.
+
+1. Read the Delta table into a DataFrame
+2. Call `createOrReplaceTempView(view_name)`
+
+#### Task 2 — GROUP BY Query
+
+Implement `run_group_by_query()` in `pipeline.py`.
+
+Write a SQL query that computes `order_count`, `total_revenue`, and `avg_order_value` per category.
+
+<details>
+<summary>Self-check</summary>
+
+Should return 3 rows (Electronics, Home & Garden, Sports). Total order_count across all categories = 20.
+
+</details>
+
+#### Task 3 — JOIN Query
+
+Implement `run_join_query()` in `pipeline.py`.
+
+1. Create and register the categories dimension
+2. JOIN orders with categories on the `category` column
+
+#### Task 4 — EXPLAIN Plan
+
+Implement `get_explain_plan()` in `pipeline.py`.
+
+Capture the query execution plan using `spark.sql(f"EXPLAIN FORMATTED {query}").collect()`.
 
 ```bash
-uv run python -m standalone
+uv run pytest tests/ -v
 ```
-
-Look for the **Small-files problem** block. You should see something like:
-
-```
-Before OPTIMIZE: {'file_count': 1000, 'row_count': 100000, 'avg_rows_per_file': 100.0, 'read_time_s': 2.3...}
-After  OPTIMIZE: {'file_count': 1,    'row_count': 100000, 'avg_rows_per_file': 100000.0, 'read_time_s': 0.4...}
--> file_count 1000 -> 1, avg_rows_per_file 100.0 -> 100000.0
-```
-
-What you are reading:
-- `file_count` must drop dramatically (1000 → small single-digit). If it stays at 1000 you are counting on-disk files — fix the helper choice.
-- `row_count` must be unchanged. OPTIMIZE rewrites files, never rows.
-- `avg_rows_per_file` must rise by ~3 orders of magnitude. This is the actual small-files signal.
-- `read_time_s` should fall (the magnitude varies; the direction is the signal).
 
 ---
 
-## Task 2 — `pruning_report` (~15 min)
+### 🔴 Advanced (~20 min)
 
-Implement `pruning_report(spark, path)` to show pruning **working and failing on the same partitioned table**.
+#### Task 5 — OPTIMIZE
 
-The table at `path` is partitioned by `order_date`. Run two filters and capture each executed plan via `df._jdf.queryExecution().executedPlan().toString()`:
+Implement `run_optimize()` in `pipeline.py`.
 
-1. Partition-column equality: `df.filter(df.order_date == '2026-01-03')`
-2. Non-partition-column equality: `df.filter(df.customer_id == 3)`
+Run `spark.sql(f"OPTIMIZE delta.\`{delta_path}\`")`.
 
-**Detection — read this carefully.** The naive check `"PartitionFilters: [" in plan` is **wrong**: `"PartitionFilters: ["` is a substring of `"PartitionFilters: []"` because `[` is the same character. Use a regex that requires non-empty bracket contents:
+#### Task 6 — ZORDER BY
 
-```python
-import re
-PARTITION_FILTERS_NONEMPTY = re.compile(r"PartitionFilters: \[[^\]]+\]")
-is_pruning = PARTITION_FILTERS_NONEMPTY.search(plan) is not None
-```
+Implement `run_zorder()` in `pipeline.py`.
 
-Return:
+Run `spark.sql(f"OPTIMIZE delta.\`{delta_path}\` ZORDER BY ({column})")`.
 
-| key | type | meaning |
-|---|---|---|
-| `partition_plan` | str | executed plan for the partition-column filter |
-| `partition_pruning` | bool | True iff non-empty `PartitionFilters` in `partition_plan` |
-| `other_plan` | str | executed plan for the `customer_id` filter |
-| `other_pruning` | bool | True iff non-empty `PartitionFilters` in `other_plan` |
+#### Task 7 — Data Consistency
 
-The lecture demonstrated only the success case. This task reproduces the most common silent failure mode in production: the table is correctly partitioned and the query is syntactically fine, but the filter column is not the partition column, so every directory gets scanned.
+Implement `read_delta_as_rows()` in `pipeline.py`.
 
-> **Why not `year(order_date)`?** Older docs warn that wrapping the partition column in a function defeats pruning. Modern Spark/Delta is smarter — it pushes those into `PartitionFilters` correctly. The reliably-broken case in current Spark is filtering on a non-partition column.
+The test verifies that GROUP BY results are identical before and after OPTIMIZE + ZORDER.
 
-### How to verify (run, do not test)
+<details>
+<summary>Self-check</summary>
 
-Re-run the pipeline:
+After OPTIMIZE and ZORDER, the data should still have 20 rows and the same aggregation results. These operations change the physical layout but not the logical data.
 
-```bash
-uv run python -m standalone
-```
-
-Look for the **Partition pruning** block. You should see something like:
-
-```
-Filter on order_date (partition column):
-  PartitionFilters: [isnotnull(order_date#42), (order_date#42 = 2026-01-03)]
-  pruning active: True
-Filter on customer_id (NOT a partition column):
-  PartitionFilters: []
-  pruning active: False  <- silent failure
-```
-
-What you are reading:
-- The first `PartitionFilters` line has a non-empty list. Spark will only read one partition directory.
-- The second `PartitionFilters` line is the empty list `[]`. Spark will scan **every** partition directory even though the query looks fine. This is the silent failure.
-- If your `partition_pruning` is False or your `other_pruning` is True, your detection logic is wrong — re-read the regex note above.
+</details>
 
 ---
 
-## :brain: Synthesis Task — Diagnose the wrong partition column (~30 min)
+### 🟣 Synthesis (~25 min)
 
-> Recombines **partitioning + executed-plan reading + parquet-file counting** into a diagnostic the lecture does not directly demonstrate. This is the synthesis exercise required by the module's lab conventions.
+#### Task 8 -- Synthesis: Temp view freshness, Delta append, and CACHE TABLE
 
-### Scenario
+Implement `count_view_with_cache()` in `pipeline.py`. The provided helper `append_extra_order(spark, delta_path, order_id=...)` writes a single new row to the Delta table.
 
-You inherit an orders pipeline. The team has 500 distinct customers and 10 product categories. A junior engineer proposes partitioning the orders table by `customer_id` "so each customer's data lives in its own folder and queries get faster". You suspect this will *worsen* performance even though pruning is technically active. **Prove it.**
+This task **recombines three lecture primitives** -- temp views, a Delta append (`mode("append")`), and `CACHE TABLE` -- into a scenario the lecture introduces but never walks through.
 
-### What to do
+Steps the function must perform:
 
-Write a script `synthesis.py` (anywhere under `standalone/`) that:
+1. Register a temp view over `delta_path`. Capture `baseline = SELECT COUNT(*) FROM view`.
+2. Append one row to the Delta path. Capture `after_append = SELECT COUNT(*) FROM view` *without* re-registering. Predict the value before you run it.
+3. Run `CACHE TABLE view` and force materialisation with one `SELECT`.
+4. Append a *second* row to the Delta path.
+5. Capture `after_cache = SELECT COUNT(*) FROM view`.
+6. `UNCACHE TABLE view` and return all three counts in a dict.
 
-1. Uses the provided `seed_orders_table(spark, path, partition_by=...)` helper (Faker-backed, 100,000 rows across 500 customer names and 10 categories) to write the same dataset twice:
-   - `orders_by_customer/` — `partition_by="customer_id"` (high cardinality)
-   - `orders_by_category/` — `partition_by="category"` (low cardinality)
-2. For each table, calls your `profile_table` and runs a filter on the partition column. Capture the plan and confirm a non-empty `PartitionFilters: [...]` list is present in *both* (pruning works either way — that is not the issue).
-3. **Prints** a comparison table with these four numbers per layout:
-   - total parquet file count
-   - average rows per parquet file
-   - whether `PartitionFilters: [...]` is non-empty in the plan
-   - read time
-4. In a 2–3 sentence docstring at the top of `synthesis.py`, explain **why** partitioning by `customer_id` worsens performance even though pruning is active. Reference the file overhead per directory.
+**The question to answer in your lab notes (this is the synthesis):** the lecture's "Check Your Understanding" Q1 implies that `CACHE TABLE` freezes the snapshot. Does it actually freeze when the underlying table is Delta? Compare your three numbers and explain what you observed in terms of the Delta transaction log.
 
-Run it the same way you ran the main pipeline:
+<details>
+<summary>Self-check (after running)</summary>
 
-```bash
-uv run python -m standalone.synthesis    # or however you wire it
-```
+Counts should be `baseline = 20`, `after_append = 21`, `after_cache = 22`.
 
-You are looking for a printed table where the customer-partitioned row has ~10× the file count and a much higher read time.
+The third number is the surprise. Spark's cached query plans for a Delta-backed view are tagged with the Delta version they were materialised against. When a new commit lands on the Delta path, the cache key no longer matches the latest version, so Spark transparently re-reads the log and the query returns the up-to-date count.
 
-### Acceptance criteria (self-checked from your printed output)
+The practical takeaway: against a Delta source, you do **not** get a frozen snapshot from `CACHE TABLE`. To pin a snapshot, you would need to either (a) collect the rows into a Python list, (b) write a copy to a non-Delta source, or (c) read a specific version via `spark.read.format("delta").option("versionAsOf", N).load(path)`. The lecture's offhand "CACHE TABLE freezes" claim is true for Parquet/JSON but not for the Delta format we are using all module.
 
-- The customer-partitioned table has at least 10× more parquet files than the category-partitioned table for the same 100,000 rows.
-- Both plans contain a non-empty `PartitionFilters: [...]` list — pruning is *not* the issue, file fragmentation is.
-- The conclusion correctly identifies high-cardinality partitioning as a small-files multiplier and recommends either a low-cardinality partition column or no partitioning + `ZORDER` on `customer_id`.
+</details>
 
 ---
 
-## Running the pipeline
+### 📝 Reflection
+
+#### Task 9 — Written Reflection: OPTIMIZE vs ZORDER
+
+Your Delta table has 200 small files and queries filter on `WHERE category = 'Electronics'`. In 2-3 sentences, explain whether you should run OPTIMIZE alone, ZORDER BY (category) alone, or both -- and why.
+
+<details>
+<summary>Self-check</summary>
+
+Run both. OPTIMIZE compacts the 200 small files into fewer large files, reducing file-open overhead. ZORDER BY (category) colocates rows with the same category within those files, so data-skipping statistics allow Spark to skip files that contain no 'Electronics' rows. Running OPTIMIZE alone reduces file count but does not improve filter selectivity. ZORDER without OPTIMIZE would rewrite files but still leave too many of them.
+
+</details>
+
+---
+
+## Running Tests
 
 ```bash
-uv run python -m standalone
+cd standalone && uv run pytest tests/ -v
 ```
 
-This is the verification loop. Read the printed output: file counts before/after `OPTIMIZE` for Task 1, and the two `PartitionFilters` lines for Task 2.
-
-> A pre-written test suite exists at `tests/test_performance.py` if you want a sanity check (`uv run pytest tests/ -v`), but it is not the point of this lab. The point is reading the diagnostic output the way you would in production. A test that says "PartitionFilters is empty" is not a substitute for *seeing* the empty `[]` in the plan and recognising it as the silent failure mode.
-
-## Hints
-
-- For Task 1, use `count_active_files(spark, path)` — not the on-disk variant.
-- For Task 2, use a regex (not a substring `in` check) to distinguish empty from non-empty `PartitionFilters` lists.
-- The executed plan is a plain Python string (`._jdf.queryExecution().executedPlan().toString()`); print it once and you'll see the structure.
-- The provided `seed_*` functions are intentionally complete. If a task feels like you are duplicating their setup, you are — call them instead.
+All 14 tests should pass when all tasks (including Task 8 -- Synthesis) are complete.
